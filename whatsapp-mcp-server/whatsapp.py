@@ -404,6 +404,65 @@ def _is_stored_self_name(jid: str, name: str | None) -> bool:
             conn.close()
 
 
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+
+
+def _exclude_archived(include_archived: bool | None) -> bool:
+    """Resolve a per-call include_archived override against WHATSAPP_EXCLUDE_ARCHIVED_CHATS."""
+    if include_archived is not None:
+        return not include_archived
+    return os.getenv("WHATSAPP_EXCLUDE_ARCHIVED_CHATS", "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _archived_chat_jids() -> list[str]:
+    """Chats archived on the phone, read from whatsmeow's app-state store.
+
+    whatsmeow persists the archive flag in whatsmeow_chat_settings, which may key
+    a DM by its LID while messages.db stores the phone JID (or the reverse), so
+    both forms are returned. A missing store or table yields [] and the caller
+    fails open: archive state is a convenience filter, never a reason to hide
+    everything or to error.
+    """
+    path = Path(WHATSMEOW_DB_PATH).resolve()
+    if not path.is_file():
+        return []
+    conn = None
+    try:
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        archived = {row[0] for row in conn.execute("SELECT chat_jid FROM whatsmeow_chat_settings WHERE archived")}
+        jids = set(archived)
+        has_lid_map = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'whatsmeow_lid_map'"
+        ).fetchone()
+        if has_lid_map:
+            for jid in archived:
+                user, _, server = jid.partition("@")
+                if server == "lid":
+                    row = conn.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+                    if row:
+                        jids.add(f"{row[0]}@s.whatsapp.net")
+                elif server == "s.whatsapp.net":
+                    row = conn.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn = ?", (user,)).fetchone()
+                    if row:
+                        jids.add(f"{row[0]}@lid")
+        return sorted(jids)
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _archived_chat_filter(column: str, include_archived: bool | None) -> tuple[str, list[str]] | None:
+    """SQL clause excluding archived chats from `column`, or None when nothing should be filtered."""
+    if not _exclude_archived(include_archived):
+        return None
+    jids = _archived_chat_jids()
+    if not jids:
+        return None
+    return f"{column} NOT IN ({','.join('?' * len(jids))})", jids
+
+
 def _like_escape(value: str) -> str:
     """Escape SQL LIKE wildcards so user input is matched literally (pair with ESCAPE '\\\\')."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -519,6 +578,7 @@ def list_messages(
     context_before: int = 1,
     context_after: int = 1,
     sort_by: str = "newest",
+    include_archived: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Get messages matching the specified criteria with optional context.
 
@@ -534,6 +594,8 @@ def list_messages(
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
         sort_by: Sort order - "newest" (default) or "oldest" for chronological ordering
+        include_archived: Search archived chats too when no chat_jid is given. None follows
+            WHATSAPP_EXCLUDE_ARCHIVED_CHATS (archived chats are searched unless it is set).
 
     Returns:
         List of message dictionaries with id, timestamp, sender, content, etc.
@@ -578,6 +640,12 @@ def list_messages(
         if chat_jid:
             where_clauses.append("messages.chat_jid = ?")
             params.append(chat_jid)
+        else:
+            # A named chat is always readable; only cross-chat searches skip archived chats.
+            archived_filter = _archived_chat_filter("messages.chat_jid", include_archived)
+            if archived_filter:
+                where_clauses.append(archived_filter[0])
+                params.extend(archived_filter[1])
 
         if query:
             # SQLite's LOWER() only handles ASCII, so LIKE LOWER(...) silently
@@ -755,8 +823,12 @@ def list_chats(
     page: int = 0,
     include_last_message: bool = True,
     sort_by: str = "last_active",
+    include_archived: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Get chats matching the specified criteria.
+
+    include_archived=None follows WHATSAPP_EXCLUDE_ARCHIVED_CHATS; True or False
+    overrides it for this call. Muted chats are unaffected.
 
     Returns:
         List of chat dictionaries with jid, name, is_group, last_message, etc.
@@ -816,6 +888,12 @@ def list_chats(
                 "OR instr(resolved_chat_name(chats.jid, chats.name), ?) > 0 OR chats.jid LIKE ?)"
             )
             params.extend([query, query, f"%{query}%"])
+
+        # Filter in SQL, before LIMIT, so pages stay full.
+        archived_filter = _archived_chat_filter("chats.jid", include_archived)
+        if archived_filter:
+            where_clauses.append(archived_filter[0])
+            params.extend(archived_filter[1])
 
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))

@@ -81,6 +81,7 @@ For PR creation, hosted review, CI, and merge readiness, use the installed `baby
 |----------|---------|---------|
 | `WHATSAPP_DB_PATH` | `../whatsapp-bridge/store/messages.db` | SQLite path used by the MCP server |
 | `WHATSMEOW_DB_PATH` | `../whatsapp-bridge/store/whatsapp.db` | whatsmeow SQLite (LID ↔ phone resolution via `whatsmeow_lid_map`) |
+| `WHATSAPP_EXCLUDE_ARCHIVED_CHATS` | `false` | `true` leaves chats archived on the phone (`whatsmeow_chat_settings.archived`) out of `list_chats` and cross-chat `list_messages`; a `chat_jid` lookup and the per-call `include_archived` override still reach them. Muted chats are unaffected |
 | `WHATSAPP_API_URL` | `http://localhost:8080/api` | Bridge REST endpoint |
 | `WHATSAPP_BRIDGE_PORT` | `8080` | Port the bridge binds to |
 | `WHATSAPP_BRIDGE_TOKEN` | generated next to `WHATSMEOW_DB_PATH` as `.bridge-token` | Bearer token required for bridge REST calls |
