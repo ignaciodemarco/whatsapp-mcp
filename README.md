@@ -496,6 +496,14 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_MCP_PORT`    | `8000`                                   | Port for the `http`/`sse` transports |
 | `WHATSAPP_PARENT_WATCHDOG_S` | `30`                              | Stdio parent-liveness poll interval (seconds); exits on parent reparent only |
 
+If your MCP client drops or overwrites settings in its config (Claude Desktop
+rewrites its config file and passes servers only a short allowlist of
+environment variables), put them in `whatsapp-mcp-server/.env` instead, one
+`KEY=VALUE` per line. The server reads it at startup and fills only keys the
+client did not set. It covers settings read while the server runs, such as
+`WHATSAPP_EXCLUDE_ARCHIVED_CHATS` and `WHATSAPP_MCP_TRANSPORT`; the database
+paths and `WHATSAPP_API_URL` still have to come from the client config.
+
 ### MCP transport (stdio vs http/sse)
 
 By default the server speaks MCP over **stdio**, which is what local clients

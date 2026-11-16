@@ -9,6 +9,7 @@ from pydantic import Field
 
 import media_preview
 import transcription
+from local_env import load_env_file
 from mcp_config import resolve_host, resolve_port, resolve_transport
 from parent_watchdog import install_stdio_parent_watchdog
 from whatsapp import (
@@ -616,6 +617,8 @@ def shutdown_handler(signum, frame):
 if __name__ == "__main__":
     # Capture before any await — os.getppid() is dynamic.
     parent_pid = os.getppid()
+    # Optional settings file next to this script; see local_env for what it covers.
+    load_env_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     # Register signal handlers for clean shutdown
     signal.signal(signal.SIGINT, shutdown_handler)
     signal.signal(signal.SIGTERM, shutdown_handler)

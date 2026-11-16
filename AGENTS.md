@@ -106,6 +106,8 @@ For PR creation, hosted review, CI, and merge readiness, use the installed `baby
 
 When adding a new env var: document it here, in `README.md`, and in `.env.example`.
 
+The MCP server also reads an optional, gitignored `whatsapp-mcp-server/.env` (`KEY=VALUE` lines) at startup through `local_env.load_env_file`. It fills only keys the process environment does not already set, and it is read after `whatsapp.py` is imported, so it covers settings read per request or in `main`'s startup block (`WHATSAPP_EXCLUDE_ARCHIVED_CHATS`, `WHATSAPP_MCP_*`), not the import-time paths (`WHATSAPP_DB_PATH`, `WHATSMEOW_DB_PATH`, `WHATSAPP_API_URL`). It exists because Claude Desktop rewrites its own config and passes servers only an allowlist of environment variables.
+
 ## Gotchas (read before editing)
 
 1. **JIDs.** WhatsApp identifies users as `1234567890@s.whatsapp.net` (DM), `123456@g.us` (group), and `<random>@lid` (link-ID, anonymous). The bridge maintains a phone↔LID map in `whatsapp.db.whatsmeow_lid_map`. Many "user is missing" / "messages don't show" bugs trace back to JID-form mismatches. Always think about both forms.
