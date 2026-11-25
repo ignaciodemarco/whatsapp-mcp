@@ -1419,6 +1419,61 @@ def send_reaction(
         return False, f"Unexpected error: {str(e)}"
 
 
+def send_poll(
+    recipient: str,
+    question: str,
+    options: list[str],
+    allow_multiple: bool = False,
+) -> tuple[bool, str]:
+    """Send a native WhatsApp poll.
+
+    Args:
+        recipient: Phone number or JID of the chat; use the group JID for a group.
+        question: The poll question.
+        options: The answer options, 2 to 12, each unique.
+        allow_multiple: Let voters pick more than one option (default: single answer).
+
+    Returns:
+        Tuple of (success, status_message).
+    """
+    try:
+        if not recipient:
+            return False, "Recipient must be provided"
+        if not question or not question.strip():
+            return False, "Question must be provided"
+        if not options or len(options) < 2:
+            return False, "A poll needs at least 2 options"
+
+        url = f"{WHATSAPP_API_BASE_URL}/poll"
+        payload: dict[str, Any] = {
+            "recipient": recipient,
+            "question": question,
+            "options": list(options),
+            "allow_multiple": allow_multiple,
+        }
+
+        response = requests.post(url, json=payload, headers=_bridge_headers())
+
+        if response.status_code == 200:
+            result = response.json()
+            return result.get("success", False), result.get("message", "Unknown response")
+
+        # The bridge explains a rejected poll (too many options, duplicates,
+        # not connected) in the JSON body; prefer that over the raw text.
+        try:
+            reason = response.json().get("message") or response.text
+        except ValueError:
+            reason = response.text
+        return False, f"Error: HTTP {response.status_code} - {reason}"
+
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except json.JSONDecodeError:
+        return False, f"Error parsing response: {response.text}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
 def mark_messages_read(
     message_ids: list[str],
     chat_jid: str,

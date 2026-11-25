@@ -233,6 +233,24 @@ automatically.
 - "Mark those messages as read"
 - "Mark the last three messages from Alice in the team group as read"
 
+#### `send_poll`
+
+Send a native WhatsApp poll (the tappable kind with a live vote count) to a person or group.
+
+**Parameters:**
+
+- `recipient` (required): Phone number or JID; use the group JID for a group
+- `question` (required): The poll question
+- `options` (required): 2 to 12 answer options, each one unique. Emoji are fine.
+- `allow_multiple` (optional, default `false`): Let voters pick more than one option. The default is a single-answer poll.
+
+The poll is stored in `messages.db` as `📊 <question>` followed by one `- <option>` line per option, so it shows up in `list_messages`. Votes are not decrypted or tallied by the bridge; read the result in WhatsApp.
+
+**Natural Language Examples:**
+
+- "Send a poll to the family group asking who is coming on Saturday: yes, no, maybe"
+- "Poll the team group on which day works, and let people pick more than one"
+
 #### `send_reaction`
 
 Send (or remove) an emoji reaction to a message.
@@ -951,6 +969,7 @@ flowchart LR
         READ["/api/mark-read"]
         DOWN["/api/download"]
         REACT["/api/react"]
+        POLL["/api/poll"]
         TYPE["/api/typing"]
         HIST["/api/history"]
         HEALTH["/api/health"]

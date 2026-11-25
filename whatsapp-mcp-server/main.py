@@ -59,6 +59,9 @@ from whatsapp import (
     send_message as whatsapp_send_message,
 )
 from whatsapp import (
+    send_poll as whatsapp_send_poll,
+)
+from whatsapp import (
     send_reaction as whatsapp_send_reaction,
 )
 
@@ -412,6 +415,29 @@ def send_reaction(
         A dictionary containing success status and a status message
     """
     success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
+    return {"success": success, "message": status_message}
+
+
+@mcp.tool()
+def send_poll(
+    recipient: str,
+    question: str,
+    options: list[str],
+    allow_multiple: bool = False,
+) -> dict[str, Any]:
+    """Send a native WhatsApp poll (the tappable kind with a live vote count) to a person or group.
+
+    Args:
+        recipient: The recipient - either a phone number with country code but no + or other symbols,
+                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
+        question: The poll question
+        options: The answer options: 2 to 12, each one unique. Emoji are fine.
+        allow_multiple: Let voters pick more than one option. Defaults to False, a single-answer poll.
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_send_poll(recipient, question, options, allow_multiple)
     return {"success": success, "message": status_message}
 
 
