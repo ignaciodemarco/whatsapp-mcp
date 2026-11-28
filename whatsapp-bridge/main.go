@@ -295,6 +295,9 @@ func ensureMessageStoreSchema(db *sql.DB) error {
 	if err := ensureColumn(db, "messages", "quoted_message_id", "TEXT"); err != nil {
 		return fmt.Errorf("failed to ensure messages.quoted_message_id column: %w", err)
 	}
+	if err := ensurePollSchema(db); err != nil {
+		return fmt.Errorf("failed to ensure poll tables: %w", err)
+	}
 	return nil
 }
 
@@ -1192,6 +1195,12 @@ func extractTextContent(msg *waProto.Message) string {
 		if t := tbr.GetSelectedDisplayText(); t != "" {
 			return t
 		}
+	}
+
+	// Polls carry their question and options in the message itself; without
+	// this branch a received poll is dropped at the storage gate.
+	if poll := extractPollCreation(msg); poll != nil {
+		return pollContent(poll.GetName(), pollOptionNames(poll))
 	}
 
 	return ""
@@ -2129,6 +2138,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		return
 	}
 
+	// A vote on a poll is its own stanza too. It updates the poll's tally and
+	// is not a chat message: no messages row, no change to chat recency.
+	if msg.Message.GetPollUpdateMessage() != nil {
+		handlePollVote(client, messageStore, msg, chatJID, sender, logger)
+		return
+	}
+
 	// Extract text content
 	content := extractTextContent(msg.Message)
 
@@ -2177,6 +2193,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		// downloads, which look the row up by ID and would only fail again.
 		logger.Errorf("Failed to store message %s in %s (webhook still sent, media not downloaded): %v",
 			msg.Info.ID, chatJID, err)
+	} else {
+		storePollFromMessage(messageStore, msg.Message, msg.Info.ID, chatJID, logger)
 	}
 
 	var quotedIsFromMe *bool
@@ -3740,6 +3758,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
 					syncedCount++
+					storePollFromMessage(messageStore, msg.Message.Message, msgID, chatJID, logger)
+					storeHistoryPollVotes(client, messageStore, jid, chatJID, msg.Message, logger)
 					// Log successful message storage
 					if mediaType != "" {
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
