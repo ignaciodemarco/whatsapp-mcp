@@ -16,7 +16,7 @@ import (
 //
 // list_chats orders by chats.last_message_time and the MCP server derives
 // `unread` from the message row at that instant. Reactions and protocol
-// messages (revokes, ephemeral-setting changes, polls…) must therefore never
+// messages (revokes, ephemeral-setting changes, poll votes…) must therefore never
 // move it: WhatsApp neither reorders nor badges a chat for them.
 
 func reactionEvent(targetID, emoji string, ts time.Time, fromMe bool) *events.Message {

@@ -35,6 +35,9 @@ from whatsapp import (
     get_message_context as whatsapp_get_message_context,
 )
 from whatsapp import (
+    get_poll_results as whatsapp_get_poll_results,
+)
+from whatsapp import (
     get_sender_name as whatsapp_get_sender_name,
 )
 from whatsapp import (
@@ -439,6 +442,27 @@ def send_poll(
     """
     success, status_message = whatsapp_send_poll(recipient, question, options, allow_multiple)
     return {"success": success, "message": status_message}
+
+
+@mcp.tool()
+def get_poll_results(message_id: str, chat_jid: str | None = None) -> dict[str, Any]:
+    """Get the current tally of a WhatsApp poll: votes per option and who cast them.
+
+    A poll appears in list_messages as a message whose content starts with "📊", followed by one
+    "- option" line per option. Pass that message's id here. Works for polls you sent and polls
+    other people sent, for votes the bridge received after it learned to read them.
+
+    Args:
+        message_id: The ID of the poll message
+        chat_jid: The JID of the chat the poll is in (optional)
+
+    Returns:
+        found: False with a message explaining why when the poll is not stored. Otherwise the
+        question, allow_multiple, total_voters (people with at least one option ticked), and
+        options: each with name, votes and voters (phone and display name). unmatched_votes counts
+        ticks on an option this store does not list.
+    """
+    return whatsapp_get_poll_results(message_id, chat_jid)
 
 
 @mcp.tool()

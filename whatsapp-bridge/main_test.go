@@ -129,6 +129,9 @@ func newTestMessageStore(t *testing.T) *MessageStore {
 	if err != nil {
 		t.Fatalf("failed to create tables: %v", err)
 	}
+	if err := ensurePollSchema(db); err != nil {
+		t.Fatalf("failed to create poll tables: %v", err)
+	}
 	t.Cleanup(func() { _ = db.Close() })
 	return &MessageStore{db: db}
 }

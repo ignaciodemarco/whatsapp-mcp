@@ -244,12 +244,30 @@ Send a native WhatsApp poll (the tappable kind with a live vote count) to a pers
 - `options` (required): 2 to 12 answer options, each one unique. Emoji are fine.
 - `allow_multiple` (optional, default `false`): Let voters pick more than one option. The default is a single-answer poll.
 
-The poll is stored in `messages.db` as `📊 <question>` followed by one `- <option>` line per option, so it shows up in `list_messages`. Votes are not decrypted or tallied by the bridge; read the result in WhatsApp.
+The poll is stored in `messages.db` as `📊 <question>` followed by one `- <option>` line per option, so it shows up in `list_messages`. Read the votes with `get_poll_results`.
 
 **Natural Language Examples:**
 
 - "Send a poll to the family group asking who is coming on Saturday: yes, no, maybe"
 - "Poll the team group on which day works, and let people pick more than one"
+
+#### `get_poll_results`
+
+Get the current tally of a poll: how many votes each option has and who cast them. Works for polls you sent and polls other people sent.
+
+**Parameters:**
+
+- `message_id` (required): ID of the poll message, the `📊` row `list_messages` returns
+- `chat_jid` (optional): JID of the chat the poll is in
+
+**Returns:** `question`, `allow_multiple`, `total_voters`, and `options`, each with `name`, `votes` and `voters` (phone and display name). When the poll is not stored, `found` is `false` and `message` says why.
+
+Received polls are stored like sent ones, as `📊 <question>` plus one `- <option>` line per option. Votes arrive encrypted with the poll's message secret; the bridge decrypts each one as it arrives and keeps every voter's current selection, so a changed or withdrawn vote replaces the earlier one. History sync also delivers polls together with their votes. A vote that reached a bridge older than this feature was not kept, so a poll from before the upgrade shows only the votes cast or re-synced since.
+
+**Natural Language Examples:**
+
+- "How many people said yes in the poll in the tennis group?"
+- "Who hasn't voted in the poll I sent to the team?"
 
 #### `send_reaction`
 

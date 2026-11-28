@@ -8,8 +8,8 @@ package main
 // the message secret votes are encrypted with); this file wires it to
 // POST /api/poll.
 //
-// Only creating a poll is covered. Votes arrive as encrypted PollUpdateMessage
-// events and are not decrypted or tallied here.
+// This file covers creating a poll. Reading polls and their votes (ours and
+// other people's) lives in poll_read.go.
 
 import (
 	"context"
@@ -105,14 +105,7 @@ func applyPollEphemeralSettings(msg *waProto.Message, settings ChatEphemeralSett
 // pollStoredContent is the text persisted to messages.db for an outbound poll,
 // so list_messages shows what was asked rather than an empty row.
 func pollStoredContent(req PollRequest) string {
-	var b strings.Builder
-	b.WriteString("📊 ")
-	b.WriteString(req.Question)
-	for _, option := range req.Options {
-		b.WriteString("\n- ")
-		b.WriteString(option)
-	}
-	return b.String()
+	return pollContent(req.Question, req.Options)
 }
 
 // sendWhatsAppPoll sends an already-normalized poll and records it in
@@ -172,6 +165,11 @@ func sendWhatsAppPoll(client *whatsmeow.Client, messageStore *MessageStore, req 
 			"", "", "", nil, nil, nil, 0, "",
 		); storeErr != nil {
 			fmt.Printf("Warning: failed to persist outbound poll: %v\n", storeErr)
+		}
+		// Record the options too, so the votes that come back can be tallied.
+		selectable := msg.GetPollCreationMessage().GetSelectableOptionsCount()
+		if pollErr := messageStore.StorePoll(resp.ID, chatJID, req.Question, req.Options, selectable); pollErr != nil {
+			fmt.Printf("Warning: failed to record outbound poll options: %v\n", pollErr)
 		}
 	}
 

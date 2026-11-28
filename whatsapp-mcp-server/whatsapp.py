@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import os.path
@@ -1472,6 +1473,97 @@ def send_poll(
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+
+def get_poll_results(message_id: str, chat_jid: str | None = None) -> dict[str, Any]:
+    """Tally a poll: how many votes each option has and who cast them.
+
+    The bridge keeps a poll's question and options in `polls` and each voter's
+    current selection in `poll_votes`, as the SHA-256 hashes of the option
+    names WhatsApp sends; the two are matched here.
+
+    Args:
+        message_id: ID of the poll message (the 📊 row list_messages returns).
+        chat_jid: Chat the poll is in. Optional; message IDs are unique enough
+            that the poll is found without it.
+
+    Returns:
+        {"found": True, question, options: [{name, votes, voters}], ...} or
+        {"found": False, "message": why}.
+    """
+    conn = _connect_messages_db()
+    try:
+        cursor = conn.cursor()
+        chat_filter = " AND chat_jid = ?" if chat_jid else ""
+        chat_params = [chat_jid] if chat_jid else []
+        try:
+            cursor.execute(
+                f"SELECT chat_jid, question, options, selectable_count FROM polls WHERE message_id = ?{chat_filter}",
+                [message_id, *chat_params],
+            )
+            poll = cursor.fetchone()
+            poll_chat = poll[0] if poll else chat_jid
+            vote_filter = " AND chat_jid = ?" if poll_chat else ""
+            cursor.execute(
+                "SELECT voter, selected_hashes FROM poll_votes WHERE poll_message_id = ?"
+                f"{vote_filter} ORDER BY voted_at_ms, voter",
+                [message_id, *([poll_chat] if poll_chat else [])],
+            )
+            votes = cursor.fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return {
+                "found": False,
+                "message": "This store has no poll data: the WhatsApp bridge that wrote it predates poll reading. "
+                "Update and restart the bridge; polls and votes received from then on are recorded.",
+            }
+    finally:
+        conn.close()
+
+    selections = [(voter, json.loads(raw or "[]")) for voter, raw in votes]
+    if not poll:
+        result: dict[str, Any] = {"found": False, "message": f"No poll with message ID {message_id} is stored."}
+        votes_seen = sum(1 for _, selected in selections if selected)
+        if votes_seen:
+            result["votes_seen"] = votes_seen
+            result["message"] = (
+                f"{votes_seen} vote(s) on poll {message_id} are stored, but the poll itself was never received by "
+                "the bridge, so its options cannot be named."
+            )
+        return result
+
+    _, question, raw_options, selectable_count = poll
+    option_names: list[str] = json.loads(raw_options or "[]")
+    options = [{"name": name, "votes": 0, "voters": []} for name in option_names]
+    by_hash = {hashlib.sha256(name.encode("utf-8")).hexdigest(): option for name, option in zip(option_names, options)}
+
+    total_voters = 0
+    unmatched_votes = 0
+    for voter, selected in selections:
+        if not selected:
+            continue  # voted, then unticked everything
+        total_voters += 1
+        voter_entry = {"phone": voter, "name": get_sender_name(voter)}
+        for option_hash in selected:
+            option = by_hash.get(option_hash)
+            if option is None:
+                unmatched_votes += 1
+                continue
+            option["votes"] += 1
+            option["voters"].append(voter_entry)
+
+    return {
+        "found": True,
+        "message_id": message_id,
+        "chat_jid": poll_chat,
+        "question": question,
+        "allow_multiple": selectable_count != 1,
+        "options": options,
+        "total_voters": total_voters,
+        # Votes for an option this store does not list (added after the poll was recorded).
+        "unmatched_votes": unmatched_votes,
+    }
 
 
 def mark_messages_read(
