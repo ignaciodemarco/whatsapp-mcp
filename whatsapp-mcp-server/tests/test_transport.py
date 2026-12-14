@@ -146,3 +146,112 @@ class TestConfigureServer:
         server = self._server()
         main.configure_server(server, {"WHATSAPP_MCP_STATELESS_HTTP": "no"}, "streamable-http")
         assert server.settings.stateless_http is False
+
+
+class TestBuildHttpApp:
+    """main.build_http_app(mcp, env, transport, platform): same-account wiring (feature 006, FR-023)."""
+
+    @staticmethod
+    def _server(calls=None):
+        from mcp.server.fastmcp import FastMCP
+
+        server = FastMCP("test")
+
+        @server.tool()
+        def ping() -> str:
+            if calls is not None:
+                calls.append("ping")
+            return "pong-result"
+
+        return server
+
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_windows_wraps_in_middleware(self, transport):
+        import main
+        import same_account
+
+        app = main.build_http_app(self._server(), {}, transport, "win32")
+        assert isinstance(app, same_account.SameAccountMiddleware)
+        assert app.log_path is None
+
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_log_path_comes_from_env(self, transport, tmp_path):
+        import main
+        import same_account
+
+        log = str(tmp_path / "shared.log")
+        app = main.build_http_app(self._server(), {"WHATSAPP_MCP_LOG_FILE": log}, transport, "win32")
+        assert isinstance(app, same_account.SameAccountMiddleware)
+        assert app.log_path == log
+
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_allow_other_accounts_returns_unwrapped_app(self, transport):
+        import main
+        import same_account
+
+        app = main.build_http_app(
+            self._server(), {"WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS": "true"}, transport, "win32"
+        )
+        assert not isinstance(app, same_account.SameAccountMiddleware)
+
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_non_windows_returns_unwrapped_app(self, transport):
+        import main
+        import same_account
+
+        app = main.build_http_app(self._server(), {}, transport, "linux")
+        assert not isinstance(app, same_account.SameAccountMiddleware)
+
+    def test_allow_other_accounts_false_value_still_wraps(self):
+        import main
+        import same_account
+
+        app = main.build_http_app(
+            self._server(), {"WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS": "false"}, "streamable-http", "win32"
+        )
+        assert isinstance(app, same_account.SameAccountMiddleware)
+
+    @staticmethod
+    def _call_ping(client):
+        return client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "ping", "arguments": {}},
+            },
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+
+    def test_refused_tool_call_runs_no_tool(self, monkeypatch):
+        import main
+        import same_account
+        from starlette.testclient import TestClient
+
+        monkeypatch.setattr(same_account, "is_same_account", lambda client, server: (False, 4242))
+        calls = []
+        server = self._server(calls)
+        main.configure_server(server, {"WHATSAPP_MCP_STATELESS_HTTP": "true"}, "streamable-http")
+        app = main.build_http_app(server, {}, "streamable-http", "win32")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            response = self._call_ping(client)
+        assert response.status_code == 403
+        assert response.text == "Forbidden"
+        assert calls == []
+
+    def test_allowed_tool_call_runs_the_tool(self, monkeypatch):
+        import main
+        import same_account
+        from starlette.testclient import TestClient
+
+        monkeypatch.setattr(same_account, "is_same_account", lambda client, server: (True, 4242))
+        calls = []
+        server = self._server(calls)
+        main.configure_server(server, {"WHATSAPP_MCP_STATELESS_HTTP": "true"}, "streamable-http")
+        app = main.build_http_app(server, {}, "streamable-http", "win32")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            response = self._call_ping(client)
+        assert response.status_code == 200
+        assert "pong-result" in response.text
+        assert calls == ["ping"]
