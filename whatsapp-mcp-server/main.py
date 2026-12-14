@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from pydantic import Field
 
 import media_preview
+import same_account
 import transcription
 from local_env import load_env_file
 from mcp_config import (
@@ -674,6 +675,22 @@ def configure_server(mcp, env, transport):
         mcp.settings.stateless_http = resolve_bool(env.get("WHATSAPP_MCP_STATELESS_HTTP"), False)
 
 
+def build_http_app(mcp, env, transport, platform=sys.platform):
+    """Return the ASGI app for a network transport, behind the same-account check on Windows (feature 006, FR-023)."""
+    app = mcp.sse_app() if transport == "sse" else mcp.streamable_http_app()
+    try:
+        allow_others = resolve_bool(env.get("WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS"), False)
+    except ValueError:
+        allow_others = False  # an unreadable value keeps the check on
+    if platform != "win32":
+        print("Same-account check is off: it is available on Windows only.", file=sys.stderr)
+        return app
+    if allow_others:
+        print("Same-account check is off: WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS is set.", file=sys.stderr)
+        return app
+    return same_account.SameAccountMiddleware(app, log_path=env.get("WHATSAPP_MCP_LOG_FILE") or None)
+
+
 def shutdown_handler(signum, frame):
     """Handle shutdown signals gracefully to prevent zombie processes."""
     sys.exit(0)
@@ -708,4 +725,14 @@ if __name__ == "__main__":
 
     if transport == "stdio":
         install_stdio_parent_watchdog("WHATSAPP_PARENT_WATCHDOG_S", parent_pid=parent_pid)
-    mcp.run(transport=transport)
+        mcp.run(transport=transport)
+    else:
+        import uvicorn
+
+        uvicorn.run(
+            build_http_app(mcp, os.environ, transport),
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            log_level=mcp.settings.log_level.lower(),
+            proxy_headers=False,
+        )

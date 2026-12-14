@@ -570,6 +570,29 @@ When one `http` server is shared by several clients, two optional settings
 On `http`/`sse`, tools also run in worker threads, so one slow tool call does
 not hold up the others.
 
+#### Same-account check (Windows)
+
+On Windows, the `http`/`sse` server answers a request only when the program that
+opened the connection runs under the same Windows account as the server. It
+looks up the owning process of the loopback connection and compares that
+process's account with its own. Every other caller gets a plain `403 Forbidden`
+before any tool runs: a program under another local account, a system service,
+a caller whose account cannot be determined (the check fails closed), and a
+same-account program running with reduced rights (a restricted token, an app
+container, or an integrity level below Medium, as sandboxes use). Programs of
+the same account with normal or elevated rights are answered. A request that
+carries an `X-Forwarded-For` or `Forwarded` header is refused too, and the
+server does not trust those headers (it runs uvicorn with `proxy_headers=False`).
+On other platforms the check is off.
+
+Each refusal is logged as one line, `<local time> same-account: refused pid=<pid>`,
+with no other detail.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WHATSAPP_MCP_LOG_FILE` | unset | File that receives the refusal lines. Unset, they go to the `same_account` logger (stderr) |
+| `WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS` | `false` | `true` turns the check off and logs one line to stderr saying so |
+
 > **Security:** `WHATSAPP_MCP_HOST` defaults to `127.0.0.1`, so the HTTP/SSE
 > server is reachable only from the local machine. The server has no built-in
 > authentication, and the underlying bridge can read and send WhatsApp messages
