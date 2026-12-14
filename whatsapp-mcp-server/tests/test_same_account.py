@@ -232,10 +232,11 @@ class _Served:
         self.server.should_exit = True
         self.thread.join(timeout=20)
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
             headers = {"Content-Type": "text/plain"} if body is not None else {}
+            headers.update(extra_headers or {})
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.getheader("Content-Type"), resp.read()
