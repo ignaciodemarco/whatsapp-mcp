@@ -310,7 +310,10 @@ class TestUvicornDoesNotTrustForwardedHeaders:
 
     @pytest.mark.skipif(sys.platform != "win32", reason="the same-account check is Windows only")
     @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
-    def test_check_is_given_the_real_peer_not_the_forwarded_for_header(self, monkeypatch, transport):
+    def test_real_peer_is_checked_and_forwarded_requests_are_refused(self, monkeypatch, tmp_path, transport):
+        """Served with the arguments __main__ passes to uvicorn.run: (a) a plain request reaches the check with its
+        real TCP peer and is answered; (b) the same request carrying X-Forwarded-For (naming another live loopback
+        connection) is refused 403 before the check runs and before the app runs."""
         import http.client
         import socket
         import threading
@@ -322,6 +325,16 @@ class TestUvicornDoesNotTrustForwardedHeaders:
 
         ((args, kwargs),) = self._run_main_as_script(monkeypatch, transport)
         app = args[0] if args else kwargs["app"]
+        monkeypatch.setattr(app, "log_path", str(tmp_path / "refusals.log"))
+        inner_calls = []
+        inner = app.app
+
+        async def spy_inner(scope, receive, send):
+            inner_calls.append(scope["type"])
+            await inner(scope, receive, send)
+
+        monkeypatch.setattr(app, "app", spy_inner)
+        config = {k: v for k, v in kwargs.items() if k not in ("host", "port")}
 
         seen = []
         real_check = same_account.is_same_account
@@ -335,7 +348,6 @@ class TestUvicornDoesNotTrustForwardedHeaders:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        config = {k: v for k, v in kwargs.items() if k not in ("host", "port")}
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", **config))
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
@@ -350,11 +362,30 @@ class TestUvicornDoesNotTrustForwardedHeaders:
                 other = socket.create_connection(listener.getsockname())
                 try:
                     other_port = other.getsockname()[1]
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request("GET", "/no-such-path")
+                        real_port = conn.sock.getsockname()[1]
+                        plain = conn.getresponse()
+                        plain_status = plain.status
+                        plain.read()
+                    finally:
+                        conn.close()
+                    assert plain_status == 404  # answered: it reached the app (no such route)
+                    assert seen == [("127.0.0.1", real_port)], (
+                        f"check was given {seen}, the real peer is 127.0.0.1:{real_port}"
+                    )
+                    assert inner_calls == ["http"]
+                    assert real_port != other_port
+
+                    seen.clear()
+                    inner_calls.clear()
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                     try:
                         conn.request("GET", "/no-such-path", headers={"X-Forwarded-For": f"127.0.0.1:{other_port}"})
-                        real_port = conn.sock.getsockname()[1]
-                        conn.getresponse().read()
+                        forwarded = conn.getresponse()
+                        forwarded_status, forwarded_body = forwarded.status, forwarded.read()
                     finally:
                         conn.close()
                 finally:
@@ -363,5 +394,7 @@ class TestUvicornDoesNotTrustForwardedHeaders:
             server.should_exit = True
             thread.join(timeout=15)
 
-        assert real_port != other_port
-        assert seen == [("127.0.0.1", real_port)], f"check was given {seen}, the real peer is 127.0.0.1:{real_port}"
+        assert forwarded_status == 403
+        assert forwarded_body == b"Forbidden"
+        assert seen == []  # the check was not called
+        assert inner_calls == []  # the app was not called
