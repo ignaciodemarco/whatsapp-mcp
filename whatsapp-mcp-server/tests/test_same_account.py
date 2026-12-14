@@ -4,6 +4,8 @@ This file is copied unchanged into the other shared servers, so it imports
 nothing from the fork except the same_account module.
 """
 
+import asyncio
+import ctypes
 import http.client
 import os
 import re
@@ -352,6 +354,403 @@ class TestMiddlewareRefuses:
 
         s = served(lambda app: same_account.SameAccountMiddleware(app, check=check))
         assert s.request("GET", "/hello")[0] == 200
-        (client, server), = seen
+        ((client, server),) = seen
         assert server[0] == "127.0.0.1" and server[1] == s.port
         assert client[0] == "127.0.0.1" and client[1] != s.port
+
+
+# ---- forwarded headers are refused before the check is consulted -------------------------------
+
+
+def _http_scope(headers):
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/hello",
+        "raw_path": b"/hello",
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 5000),
+        "server": ("127.0.0.1", 8000),
+    }
+
+
+def _drive(middleware, scope):
+    sent = []
+    receive_calls = []
+
+    async def receive():
+        receive_calls.append(1)
+        return {"type": "http.request", "body": b"secret-body-text", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(middleware(scope, receive, send))
+    return sent, receive_calls
+
+
+FORWARDED_CASES = [
+    ([(b"x-forwarded-for", b"127.0.0.1:5000")], "x-forwarded-for-lower"),
+    ([(b"X-Forwarded-For", b"203.0.113.9")], "x-forwarded-for-mixed-case"),
+    ([(b"X-FORWARDED-FOR", b"")], "x-forwarded-for-empty-value"),
+    ([(b"forwarded", b"for=127.0.0.1")], "forwarded-lower"),
+    ([(b"Forwarded", b"for=203.0.113.9;proto=http")], "forwarded-mixed-case"),
+    ([(b"FORWARDED", b"")], "forwarded-empty-value"),
+    ([(b"host", b"127.0.0.1"), (b"accept", b"*/*"), (b"x-forwarded-for", b"1.2.3.4")], "among-other-headers"),
+]
+
+
+class TestForwardedHeadersRefused:
+    @pytest.mark.parametrize(("headers", "case"), FORWARDED_CASES, ids=[c[1] for c in FORWARDED_CASES])
+    def test_refused_before_the_check_even_when_the_check_would_allow(self, tmp_path, headers, case):
+        log = tmp_path / "refusals.log"
+        check_calls = []
+        app_calls = []
+
+        def check(client, server):
+            check_calls.append((client, server))
+            return True, 1
+
+        async def app(scope, receive, send):
+            app_calls.append(scope)
+
+        middleware = same_account.SameAccountMiddleware(app, log_path=str(log), check=check)
+        sent, receive_calls = _drive(middleware, _http_scope(headers))
+        assert check_calls == []
+        assert app_calls == []
+        assert receive_calls == []
+        assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
+        assert sent[0]["status"] == 403
+        assert dict(sent[0]["headers"])[b"content-type"].startswith(b"text/plain")
+        assert sent[1]["body"] == b"Forbidden"
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert re.match(REFUSAL_LINE % r"\S+", lines[0])
+        assert "secret-body-text" not in lines[0]
+
+    def test_without_those_headers_the_allowing_check_lets_the_request_through(self):
+        app_calls = []
+
+        async def app(scope, receive, send):
+            app_calls.append(scope)
+
+        middleware = same_account.SameAccountMiddleware(app, check=lambda client, server: (True, 1))
+        _drive(middleware, _http_scope([(b"host", b"127.0.0.1"), (b"x-forwarded-proto", b"http")]))
+        assert len(app_calls) == 1
+
+    @windows_only
+    def test_uvicorn_defaults_cannot_be_used_to_borrow_another_connection(self, served, tmp_path):
+        log = tmp_path / "refusals.log"
+        s = served(lambda app: same_account.SameAccountMiddleware(app, log_path=str(log)))
+        # A real connection of this process to the server: its port is a valid (same-account) row.
+        held = socket.create_connection(("127.0.0.1", s.port), timeout=20)
+        try:
+            held_port = held.getsockname()[1]
+            spoofed = {"X-Forwarded-For": f"127.0.0.1:{held_port}"}
+            status, _, content = s.request("GET", "/hello", extra_headers=spoofed)
+            assert (status, content) == (403, b"Forbidden")
+            assert s.calls == []
+            assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+            assert s.request("GET", "/hello")[0] == 200
+            assert len(s.calls) == 1
+        finally:
+            held.close()
+
+
+# ---- token reads fail closed -------------------------------------------------------------------
+
+_TOKEN_RESTRICTED_SIDS = 11
+
+
+class _FailingApi:
+    """Wraps the module's Windows API object; chosen calls report failure (FALSE with an error code)."""
+
+    def __init__(self, real, failing, token_classes_failing=()):
+        self._real = real
+        self._failing = failing
+        self._classes = token_classes_failing
+
+    def __getattr__(self, name):
+        target = getattr(self._real, name)
+        if name in self._failing:
+            return self._fail
+        if name == "GetTokenInformation" and self._classes:
+
+            def wrapped(handle, info_class, *rest):
+                if info_class in self._classes:
+                    return self._fail()
+                return target(handle, info_class, *rest)
+
+            return wrapped
+        return target
+
+    @staticmethod
+    def _fail(*args):
+        ctypes.set_last_error(5)
+        return 0
+
+
+@windows_only
+class TestTokenReadsFailClosed:
+    def test_restricted_query_failure_raises_oserror(self, monkeypatch):
+        real = same_account._api()
+        fake = _FailingApi(real, {"IsTokenRestricted"}, token_classes_failing={_TOKEN_RESTRICTED_SIDS})
+        monkeypatch.setattr(same_account, "_api_cache", fake)
+        with pytest.raises(OSError):
+            same_account.process_token_rights(os.getpid())
+
+    def test_restricted_query_failure_means_refused_with_pid(self, child_connection, monkeypatch):
+        real = same_account._api()
+        fake = _FailingApi(real, {"IsTokenRestricted"}, token_classes_failing={_TOKEN_RESTRICTED_SIDS})
+        monkeypatch.setattr(same_account, "_api_cache", fake)
+        result = same_account.is_same_account(child_connection["client"], child_connection["server"])
+        assert result == (False, child_connection["child_pid"])
+
+    @pytest.mark.parametrize("failing", ["OpenProcess", "OpenProcessToken", "GetSidSubAuthority"])
+    def test_any_failing_windows_call_raises_oserror(self, monkeypatch, failing):
+        fake = _FailingApi(same_account._api(), {failing})
+        monkeypatch.setattr(same_account, "_api_cache", fake)
+        with pytest.raises(OSError):
+            same_account.process_token_rights(os.getpid())
+
+    @pytest.mark.parametrize("info_class", [25, 29], ids=["integrity-level", "app-container"])
+    def test_any_failing_token_information_class_raises_oserror(self, monkeypatch, info_class):
+        fake = _FailingApi(same_account._api(), set(), token_classes_failing={info_class})
+        monkeypatch.setattr(same_account, "_api_cache", fake)
+        with pytest.raises(OSError):
+            same_account.process_token_rights(os.getpid())
+
+    def test_unknown_pid_is_refused_without_error(self, monkeypatch):
+        monkeypatch.setattr(same_account, "caller_pid", lambda client, server: 0x7FFFFFF0)
+        assert same_account.is_same_account(("127.0.0.1", 1), ("127.0.0.1", 2)) == (False, 0x7FFFFFF0)
+
+
+# ---- real reduced-rights callers (Low integrity, restricted token), started unelevated ----------
+
+_REDUCED_CHILD_CODE = (
+    "import socket,sys;"
+    "g=socket.create_connection(('127.0.0.1',int(sys.argv[1])));g.recv(1);"
+    "s=socket.create_connection(('127.0.0.1',int(sys.argv[2])));"
+    "s.sendall(sys.argv[3].replace('|','\\r\\n').encode());"
+    "d=b''.join(iter(lambda:s.recv(4096),b''));"
+    "sys.exit(int(d.split(b' ')[1]) if d else 1)"
+)
+
+
+def _start_reduced_child(kind, argv_tail):
+    """Start this interpreter as a child whose token is a Low-integrity or restricted copy of ours.
+
+    Returns (process_handle, thread_handle). No privilege is needed: the new token is derived from our own.
+    """
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    vp = ctypes.c_void_p
+    k32.GetCurrentProcess.restype = vp
+    k32.CloseHandle.argtypes = [vp]
+    adv.OpenProcessToken.argtypes = [vp, wintypes.DWORD, ctypes.POINTER(vp)]
+    adv.DuplicateTokenEx.argtypes = [vp, wintypes.DWORD, vp, ctypes.c_int, ctypes.c_int, ctypes.POINTER(vp)]
+    adv.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(vp)]
+    adv.GetLengthSid.argtypes = [vp]
+    adv.GetLengthSid.restype = wintypes.DWORD
+    adv.SetTokenInformation.argtypes = [vp, ctypes.c_int, vp, wintypes.DWORD]
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", vp), ("Attributes", wintypes.DWORD)]
+
+    adv.CreateRestrictedToken.argtypes = [
+        vp,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        vp,
+        wintypes.DWORD,
+        vp,
+        wintypes.DWORD,
+        ctypes.POINTER(SidAndAttributes),
+        ctypes.POINTER(vp),
+    ]
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", vp),
+            ("hStdInput", vp),
+            ("hStdOutput", vp),
+            ("hStdError", vp),
+        ]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", vp),
+            ("hThread", vp),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    adv.CreateProcessAsUserW.argtypes = [
+        vp,
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        vp,
+        vp,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        vp,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(StartupInfo),
+        ctypes.POINTER(ProcessInformation),
+    ]
+
+    def check(ok, what):
+        if not ok:
+            raise OSError(f"{what} failed (error {ctypes.get_last_error()})")
+
+    own = vp()
+    # TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT
+    check(adv.OpenProcessToken(k32.GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, ctypes.byref(own)), "OpenProcessToken")
+    primary = vp()
+    check(adv.DuplicateTokenEx(own, 0, None, 2, 1, ctypes.byref(primary)), "DuplicateTokenEx")
+    k32.CloseHandle(own)
+    sids = []
+
+    def sid(text):
+        pointer = vp()
+        check(adv.ConvertStringSidToSidW(text, ctypes.byref(pointer)), "ConvertStringSidToSidW")
+        sids.append(pointer)
+        return pointer
+
+    if kind == "low":
+        label = sid("S-1-16-4096")
+        tml = SidAndAttributes(label, 0x20)  # SE_GROUP_INTEGRITY
+        check(
+            adv.SetTokenInformation(primary, 25, ctypes.byref(tml), ctypes.sizeof(tml) + adv.GetLengthSid(label)),
+            "SetTokenInformation",
+        )
+        token = primary
+    else:
+        restrict = (SidAndAttributes * 3)(
+            SidAndAttributes(sid(same_account.own_user_sid()), 0),
+            SidAndAttributes(sid("S-1-1-0"), 0),
+            SidAndAttributes(sid("S-1-5-32-545"), 0),
+        )
+        token = vp()
+        check(
+            adv.CreateRestrictedToken(primary, 0, 0, None, 0, None, 3, restrict, ctypes.byref(token)),
+            "CreateRestrictedToken",
+        )
+        k32.CloseHandle(primary)
+    exe = sys.executable
+    cmd = ctypes.create_unicode_buffer(
+        subprocess.list2cmdline([exe, "-I", "-B", "-c", _REDUCED_CHILD_CODE, *argv_tail])
+    )
+    si = StartupInfo()
+    si.cb = ctypes.sizeof(si)
+    pi = ProcessInformation()
+    # CREATE_NO_WINDOW
+    created = adv.CreateProcessAsUserW(token, exe, cmd, None, None, False, 0x08000000, None, None, si, pi)
+    error = ctypes.get_last_error()
+    k32.CloseHandle(token)
+    for pointer in sids:
+        ctypes.windll.kernel32.LocalFree(pointer)
+    if not created:
+        raise OSError(f"CreateProcessAsUserW failed (error {error})")
+    return pi.hProcess, pi.hThread
+
+
+def _finish_reduced_child(process, thread, timeout_ms=30000):
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    vp = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [vp, wintypes.DWORD]
+    k32.GetExitCodeProcess.argtypes = [vp, ctypes.POINTER(wintypes.DWORD)]
+    k32.TerminateProcess.argtypes = [vp, wintypes.UINT]
+    k32.CloseHandle.argtypes = [vp]
+    k32.WaitForSingleObject(process, timeout_ms)
+    code = wintypes.DWORD()
+    k32.GetExitCodeProcess(process, ctypes.byref(code))
+    if code.value == 259:  # STILL_ACTIVE
+        k32.TerminateProcess(process, 1)
+    k32.CloseHandle(process)
+    k32.CloseHandle(thread)
+    return code.value
+
+
+def _reduced_client(kind, server_port, extra_headers=()):
+    """Run a reduced-rights child that asks the server for /hello.
+
+    Returns (pid, rights, status): the pid of the child's connection, its token rights as read from this
+    process before it sent anything, and the HTTP status it received (the child's exit code).
+    """
+    gate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    gate.bind(("127.0.0.1", 0))
+    gate.listen(1)
+    request = "GET /hello HTTP/1.1|Host: 127.0.0.1|Connection: close|" + "".join(h + "|" for h in extra_headers) + "|"
+    process, thread = _start_reduced_child(kind, [str(gate.getsockname()[1]), str(server_port), request])
+    conn = None
+    try:
+        gate.settimeout(30)
+        conn, _ = gate.accept()
+        pid = same_account.caller_pid(conn.getpeername(), conn.getsockname())
+        assert pid is not None
+        rights = same_account.process_token_rights(pid)
+        conn.sendall(b"g")
+    finally:
+        if conn is not None:
+            status = _finish_reduced_child(process, thread)
+            conn.close()
+        else:
+            status = _finish_reduced_child(process, thread, timeout_ms=1)
+        gate.close()
+    return pid, rights, status
+
+
+@windows_only
+class TestRealReducedCallers:
+    @pytest.mark.parametrize(
+        ("kind", "rights"),
+        [("low", (False, False, 0x1000))],
+        ids=["low-integrity"],
+    )
+    def test_reduced_child_reports_its_rights_and_is_refused(self, served, tmp_path, kind, rights):
+        log = tmp_path / "refusals.log"
+        s = served(lambda app: same_account.SameAccountMiddleware(app, log_path=str(log)))
+        pid, seen, status = _reduced_client(kind, s.port)
+        assert seen == rights
+        assert status == 403
+        assert s.calls == []
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert re.match(REFUSAL_LINE % pid, lines[0])
+
+    def test_low_integrity_child_cannot_borrow_a_connection_with_forwarded_for(self, served, tmp_path):
+        log = tmp_path / "refusals.log"
+        s = served(lambda app: same_account.SameAccountMiddleware(app, log_path=str(log)))
+        held = socket.create_connection(("127.0.0.1", s.port), timeout=20)
+        try:
+            held_port = held.getsockname()[1]
+            _, rights, status = _reduced_client("low", s.port, [f"X-Forwarded-For: 127.0.0.1:{held_port}"])
+        finally:
+            held.close()
+        assert rights == (False, False, 0x1000)
+        assert status == 403
+        assert s.calls == []
+        assert len(log.read_text(encoding="utf-8").splitlines()) == 1
