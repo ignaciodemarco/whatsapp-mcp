@@ -36,6 +36,7 @@ _NO_ERROR = 0
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
+_TOKEN_RESTRICTED_SIDS = 11
 _TOKEN_INTEGRITY_LEVEL = 25
 _TOKEN_IS_APP_CONTAINER = 29
 
@@ -250,7 +251,9 @@ def process_token_rights(pid):
     """(restricted, app_container, integrity_rid) of process ``pid``'s token. Raises OSError on any failure."""
     with _Token(pid) as token:
         api = token.api
-        restricted = bool(api.IsTokenRestricted(token.handle))
+        # TOKEN_GROUPS starts with a DWORD GroupCount: any restricting SID makes the token restricted. Reading
+        # the fact this way (not IsTokenRestricted, which cannot tell FALSE from failure) fails closed.
+        restricted = ctypes.c_uint32.from_buffer(token.info(_TOKEN_RESTRICTED_SIDS)).value > 0
         app_container = bool(ctypes.c_uint32.from_buffer(token.info(_TOKEN_IS_APP_CONTAINER)).value)
         buf, ptr = token.sid_pointer(_TOKEN_INTEGRITY_LEVEL)
         count_ptr = api.GetSidSubAuthorityCount(ptr)
@@ -294,8 +297,23 @@ def is_same_account(client, server):
         return False, pid
 
 
+_FORWARDING_HEADERS = (b"x-forwarded-for", b"forwarded")
+
+
+def _has_forwarding_header(scope):
+    """Whether the request carries X-Forwarded-For or Forwarded (any case, any value, even empty)."""
+    for item in scope.get("headers") or ():
+        try:
+            name = bytes(item[0]).lower()
+        except (TypeError, IndexError):
+            continue
+        if name in _FORWARDING_HEADERS:
+            return True
+    return False
+
+
 class SameAccountMiddleware:
-    """Pure ASGI middleware: refuse http requests from other accounts or reduced-rights callers with 403."""
+    """Pure ASGI middleware: refuse http requests from other accounts, reduced-rights callers or forwarded requests with 403."""
 
     def __init__(self, app, *, log_path=None, check=None):
         self.app = app
@@ -307,20 +325,25 @@ class SameAccountMiddleware:
         if kind == "lifespan":
             await self.app(scope, receive, send)
             return
-        if kind != "http":
-            # No server here serves websockets; close without passing them on.
-            if kind == "websocket":
-                await send({"type": "websocket.close", "code": 1008})
+        if kind not in ("http", "websocket"):
             return
-        check = self.check if self.check is not None else is_same_account
-        try:
-            allowed, pid = check(scope.get("client"), scope.get("server"))
-        except Exception:
+        if _has_forwarding_header(scope):
+            # A forwarding header can name a different peer than the socket's: never trust it, never check.
             allowed, pid = False, None
-        if allowed:
+        else:
+            check = self.check if self.check is not None else is_same_account
+            try:
+                allowed, pid = check(scope.get("client"), scope.get("server"))
+            except Exception:
+                allowed, pid = False, None
+        if allowed and kind == "http":
             await self.app(scope, receive, send)
             return
         self._log_refusal(pid)
+        if kind == "websocket":
+            # No server here serves websockets; close without passing them on.
+            await send({"type": "websocket.close", "code": 1008})
+            return
         body = b"Forbidden"
         await send(
             {

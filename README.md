@@ -580,8 +580,10 @@ before any tool runs: a program under another local account, a system service,
 a caller whose account cannot be determined (the check fails closed), and a
 same-account program running with reduced rights (a restricted token, an app
 container, or an integrity level below Medium, as sandboxes use). Programs of
-the same account with normal or elevated rights are answered. On other
-platforms the check is off.
+the same account with normal or elevated rights are answered. A request that
+carries an `X-Forwarded-For` or `Forwarded` header is refused too, and the
+server does not trust those headers (it runs uvicorn with `proxy_headers=False`).
+On other platforms the check is off.
 
 Each refusal is logged as one line, `<local time> same-account: refused pid=<pid>`,
 with no other detail.

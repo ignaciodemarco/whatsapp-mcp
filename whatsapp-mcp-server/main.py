@@ -734,4 +734,5 @@ if __name__ == "__main__":
             host=mcp.settings.host,
             port=mcp.settings.port,
             log_level=mcp.settings.log_level.lower(),
+            proxy_headers=False,
         )
