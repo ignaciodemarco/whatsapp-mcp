@@ -557,6 +557,19 @@ WHATSAPP_MCP_TRANSPORT=sse uv run main.py
 `http` is an alias for the spec's `streamable-http` transport and is the
 recommended choice for remote connections; `sse` is kept for older clients.
 
+### Shared HTTP server
+
+When one `http` server is shared by several clients, two optional settings
+(both off by default, so existing setups behave exactly as before) help:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WHATSAPP_MCP_STATELESS_HTTP` | `false` | `true` makes the `http`/`sse` server stateless: each request stands alone, so clients can reconnect or share the server without session ids. Ignored on `stdio` |
+| `WHATSAPP_MCP_DISABLED_TOOLS` | empty | Comma-separated tool names to hide from every client in every transport, e.g. `send_message,send_file`. Unknown names are logged and ignored |
+
+On `http`/`sse`, tools also run in worker threads, so one slow tool call does
+not hold up the others.
+
 > **Security:** `WHATSAPP_MCP_HOST` defaults to `127.0.0.1`, so the HTTP/SSE
 > server is reachable only from the local machine. The server has no built-in
 > authentication, and the underlying bridge can read and send WhatsApp messages

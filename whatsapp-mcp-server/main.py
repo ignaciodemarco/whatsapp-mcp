@@ -10,8 +10,15 @@ from pydantic import Field
 import media_preview
 import transcription
 from local_env import load_env_file
-from mcp_config import resolve_host, resolve_port, resolve_transport
+from mcp_config import (
+    resolve_bool,
+    resolve_disabled_tools,
+    resolve_host,
+    resolve_port,
+    resolve_transport,
+)
 from parent_watchdog import install_stdio_parent_watchdog
+from shared_server import offload_sync_tools, remove_tools
 from whatsapp import (
     MESSAGES_DB_PATH,
     msg_to_dict,
@@ -659,6 +666,14 @@ def transcribe_audio(message_id: str, chat_jid: str, force: bool = False) -> dic
     }
 
 
+def configure_server(mcp, env, transport):
+    """Apply shared-server settings from env (feature 006)."""
+    remove_tools(mcp, resolve_disabled_tools(env.get("WHATSAPP_MCP_DISABLED_TOOLS")))
+    if transport != "stdio":
+        offload_sync_tools(mcp)
+        mcp.settings.stateless_http = resolve_bool(env.get("WHATSAPP_MCP_STATELESS_HTTP"), False)
+
+
 def shutdown_handler(signum, frame):
     """Handle shutdown signals gracefully to prevent zombie processes."""
     sys.exit(0)
@@ -688,6 +703,8 @@ if __name__ == "__main__":
             )
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+
+    configure_server(mcp, os.environ, transport)
 
     if transport == "stdio":
         install_stdio_parent_watchdog("WHATSAPP_PARENT_WATCHDOG_S", parent_pid=parent_pid)

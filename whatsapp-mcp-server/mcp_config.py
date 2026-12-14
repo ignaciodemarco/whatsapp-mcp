@@ -51,3 +51,20 @@ def resolve_port(value: str | None) -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"Invalid WHATSAPP_MCP_PORT={value!r}; must be between 1 and 65535") from None
     return port
+
+
+def resolve_disabled_tools(value: str | None) -> list[str]:
+    """Parse WHATSAPP_MCP_DISABLED_TOOLS: comma-separated tool names, blanks dropped."""
+    return [name.strip() for name in (value or "").split(",") if name.strip()]
+
+
+def resolve_bool(value: str | None, default: bool) -> bool:
+    """Parse a boolean env var (true/1/yes, false/0/no); unset or blank gives default."""
+    normalized = (value or "").strip().lower()
+    if not normalized:
+        return default
+    if normalized in ("true", "1", "yes"):
+        return True
+    if normalized in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid boolean value {value!r}; use true/false, 1/0 or yes/no")
