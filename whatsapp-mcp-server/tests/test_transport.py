@@ -1,5 +1,8 @@
 """Tests for MCP transport selection."""
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from mcp_config import resolve_host, resolve_port, resolve_transport
@@ -189,9 +192,7 @@ class TestBuildHttpApp:
         import main
         import same_account
 
-        app = main.build_http_app(
-            self._server(), {"WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS": "true"}, transport, "win32"
-        )
+        app = main.build_http_app(self._server(), {"WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS": "true"}, transport, "win32")
         assert not isinstance(app, same_account.SameAccountMiddleware)
 
     @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
@@ -225,9 +226,10 @@ class TestBuildHttpApp:
         )
 
     def test_refused_tool_call_runs_no_tool(self, monkeypatch):
+        from starlette.testclient import TestClient
+
         import main
         import same_account
-        from starlette.testclient import TestClient
 
         monkeypatch.setattr(same_account, "is_same_account", lambda client, server: (False, 4242))
         calls = []
@@ -241,9 +243,10 @@ class TestBuildHttpApp:
         assert calls == []
 
     def test_allowed_tool_call_runs_the_tool(self, monkeypatch):
+        from starlette.testclient import TestClient
+
         import main
         import same_account
-        from starlette.testclient import TestClient
 
         monkeypatch.setattr(same_account, "is_same_account", lambda client, server: (True, 4242))
         calls = []
@@ -255,3 +258,110 @@ class TestBuildHttpApp:
         assert response.status_code == 200
         assert "pong-result" in response.text
         assert calls == ["ping"]
+
+
+class TestUvicornDoesNotTrustForwardedHeaders:
+    """FR-023 review fix 1: uvicorn's default proxy_headers=True would let a local caller rewrite the client
+    address (host and port) with X-Forwarded-For, so the same-account check could look up another process's
+    connection. The __main__ network path must call uvicorn.run(..., proxy_headers=False, ...)."""
+
+    @staticmethod
+    def _run_main_as_script(monkeypatch, transport):
+        """Execute main.py as __main__ for a network transport with uvicorn.run, signal handlers and the .env
+        loader replaced; returns the recorded uvicorn.run calls. No bridge, database or port is touched."""
+        import runpy
+        import signal
+        import sys
+
+        import uvicorn
+
+        import local_env
+
+        runs = []
+        monkeypatch.setattr(uvicorn, "run", lambda *a, **k: runs.append((a, k)))
+        monkeypatch.setattr(signal, "signal", lambda *a, **k: None)
+        monkeypatch.setattr(local_env, "load_env_file", lambda *a, **k: None)
+        for name in (
+            "WHATSAPP_MCP_ALLOW_OTHER_ACCOUNTS",
+            "WHATSAPP_MCP_DISABLED_TOOLS",
+            "WHATSAPP_MCP_STATELESS_HTTP",
+            "WHATSAPP_MCP_LOG_FILE",
+            "WHATSAPP_MCP_HOST",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("WHATSAPP_MCP_TRANSPORT", transport)
+        monkeypatch.setenv("WHATSAPP_MCP_PORT", "9914")
+        monkeypatch.setattr(sys, "argv", ["main.py"])
+        main_path = str(Path(__file__).resolve().parent.parent / "main.py")
+        monkeypatch.syspath_prepend(str(Path(main_path).parent))
+        runpy.run_path(main_path, run_name="__main__")
+        return runs
+
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_main_runs_uvicorn_with_proxy_headers_off(self, monkeypatch, transport):
+        import same_account
+
+        runs = self._run_main_as_script(monkeypatch, transport)
+        assert len(runs) == 1
+        args, kwargs = runs[0]
+        assert isinstance(args[0] if args else kwargs.get("app"), same_account.SameAccountMiddleware)
+        assert kwargs.get("port") == 9914
+        assert kwargs.get("proxy_headers") is False
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="the same-account check is Windows only")
+    @pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+    def test_check_is_given_the_real_peer_not_the_forwarded_for_header(self, monkeypatch, transport):
+        import http.client
+        import socket
+        import threading
+        import time
+
+        import uvicorn
+
+        import same_account
+
+        ((args, kwargs),) = self._run_main_as_script(monkeypatch, transport)
+        app = args[0] if args else kwargs["app"]
+
+        seen = []
+        real_check = same_account.is_same_account
+
+        def recording_check(client, server):
+            seen.append(client)
+            return real_check(client, server)
+
+        monkeypatch.setattr(same_account, "is_same_account", recording_check)
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        config = {k: v for k, v in kwargs.items() if k not in ("host", "port")}
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", **config))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 15
+            while not server.started and time.time() < deadline:
+                time.sleep(0.05)
+            assert server.started, "uvicorn did not start"
+            with socket.socket() as listener:  # some other, unrelated loopback connection
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                other = socket.create_connection(listener.getsockname())
+                try:
+                    other_port = other.getsockname()[1]
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request("GET", "/no-such-path", headers={"X-Forwarded-For": f"127.0.0.1:{other_port}"})
+                        real_port = conn.sock.getsockname()[1]
+                        conn.getresponse().read()
+                    finally:
+                        conn.close()
+                finally:
+                    other.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=15)
+
+        assert real_port != other_port
+        assert seen == [("127.0.0.1", real_port)], f"check was given {seen}, the real peer is 127.0.0.1:{real_port}"
