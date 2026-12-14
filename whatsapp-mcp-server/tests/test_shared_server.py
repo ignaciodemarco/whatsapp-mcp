@@ -56,6 +56,57 @@ def _make_server():
     return server
 
 
+def _measure_concurrent_calls(server, slow_seconds=1.0, stagger=0.2):
+    """Start slow, then quick `stagger` s later; clock taken before either starts.
+
+    quick_latency = quick completion time - (t0 + stagger), so a blocked event
+    loop (which delays the stagger sleep too) cannot hide its delay.
+    """
+
+    async def scenario():
+        t0 = time.monotonic()
+
+        async def run_slow():
+            result = await server.call_tool("slow", {"seconds": slow_seconds})
+            return _text(result), time.monotonic() - t0
+
+        async def run_quick():
+            await asyncio.sleep(stagger)
+            result = await server.call_tool("quick", {})
+            return _text(result), time.monotonic() - t0
+
+        return await asyncio.gather(run_slow(), run_quick())
+
+    (slow_text, slow_done), (quick_text, quick_done) = asyncio.run(scenario())
+    return {
+        "slow_text": slow_text,
+        "quick_text": quick_text,
+        "slow_done_at": slow_done,
+        "quick_done_at": quick_done,
+        "quick_latency": quick_done - stagger,
+    }
+
+
+def _blocking_fake_offload(server):
+    """Deliberately wrong offload: runs in a thread but blocks the loop on .result()."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for tool in server._tool_manager.list_tools():
+        if tool.is_async:
+            continue
+        fn = tool.fn
+
+        def make(fn):
+            async def wrapper(**kwargs):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(fn, **kwargs).result()
+
+            return wrapper
+
+        tool.fn = make(fn)
+        tool.is_async = True
+
+
 class TestResolveDisabledTools:
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -129,27 +180,26 @@ class TestOffloadSyncTools:
 
         server = _make_server()
         shared_server.offload_sync_tools(server)
+        m = _measure_concurrent_calls(server)
+        assert "slow-done" in m["slow_text"]
+        assert "quick-done" in m["quick_text"]
+        assert m["quick_latency"] < 0.5
+        assert m["quick_done_at"] < m["slow_done_at"]
 
-        async def scenario():
-            t0 = time.monotonic()
+    def test_control_blocking_offload_is_detected_by_measurement(self):
+        """CHECK OF THE TEST ITSELF, not of shared_server.
 
-            async def run_slow():
-                result = await server.call_tool("slow", {"seconds": 1.0})
-                return _text(result), time.monotonic() - t0
-
-            async def run_quick():
-                await asyncio.sleep(0.2)
-                started = time.monotonic()
-                result = await server.call_tool("quick", {})
-                return _text(result), time.monotonic() - started
-
-            return await asyncio.gather(run_slow(), run_quick())
-
-        (slow_text, slow_elapsed), (quick_text, quick_elapsed) = asyncio.run(scenario())
-        assert "slow-done" in slow_text
-        assert "quick-done" in quick_text
-        assert quick_elapsed < 0.5
-        assert slow_elapsed >= 0.9
+        A fake offload that sets is_async=True but waits synchronously blocks the
+        event loop. The same measurement used above must show that (latency over
+        0.5 s, quick finishing after slow), proving the timing test can fail.
+        """
+        server = _make_server()
+        _blocking_fake_offload(server)
+        m = _measure_concurrent_calls(server)
+        assert "slow-done" in m["slow_text"]
+        assert "quick-done" in m["quick_text"]
+        assert m["quick_latency"] > 0.5
+        assert m["quick_done_at"] > m["slow_done_at"]
 
     def test_sync_tool_runs_off_the_event_loop_thread(self):
         import shared_server
