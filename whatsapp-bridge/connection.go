@@ -246,6 +246,26 @@ func (c *connectionManager) waitForAuthentication() {
 	}
 }
 
+// whatsmeow can announce Connected after the socket is already gone: it waits for
+// two server requests first, and a drop in between is reported before it. Nothing
+// else follows for that socket, so check it here or no retry ever starts.
+func (c *connectionManager) noticeLostSocket() {
+	before := c.snapshot()
+	client := c.client.Load()
+	// Checked without holding c.mu: IsConnected waits for whatsmeow's socket lock,
+	// which can be held while an event handler waits for c.mu.
+	if !before.Connected || client.IsConnected() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Skip when a newer event has replaced the state that was checked.
+	if c.status.Connected && c.status.UpdatedAt.Equal(before.UpdatedAt) {
+		client.Log.Warnf("Marked connected without a live socket, reconnecting")
+		c.setLocked("disconnected", "Disconnected from WhatsApp. Retrying shortly.", "disconnected")
+	}
+}
+
 func (c *connectionManager) start() {
 	c.reconnect()
 	c.wg.Add(1)
@@ -258,6 +278,7 @@ func (c *connectionManager) start() {
 			case <-c.ctx.Done():
 				return
 			case <-ticker.C:
+				c.noticeLostSocket()
 				c.mu.Lock()
 				retry := c.status.Paired && (c.status.State == "disconnected" || c.status.State == "error") && !time.Now().Before(c.nextRetry)
 				c.mu.Unlock()
