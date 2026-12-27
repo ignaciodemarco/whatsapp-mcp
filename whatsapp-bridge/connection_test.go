@@ -198,3 +198,34 @@ func TestPairSuccessStillTimesOutAndCanRetryAuthentication(t *testing.T) {
 	c.reconnect()
 	waitConnection(t, c, "connected")
 }
+
+// whatsmeow announces Connected only after two server requests, without checking
+// that the socket is still there. If the network drops in between, Disconnected
+// arrives first and the late Connected used to end every further retry.
+func TestLateConnectedEventFromDroppedSocketStillReconnects(t *testing.T) {
+	c := newConnectionManager(true)
+	// A client that never dialed has no socket, like one whose socket just dropped.
+	c.client.Store(whatsmeow.NewClient(&store.Device{}, nil))
+	attempts := &atomic.Int32{}
+	c.disconnect = func() {}
+	c.connect = func(context.Context) error {
+		if attempts.Add(1) == 1 {
+			c.handleEvent(&events.Disconnected{})
+			c.handleEvent(&events.Connected{})
+		}
+		return nil
+	}
+	t.Cleanup(c.close)
+	c.start()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for attempts.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no new attempt after the socket dropped, stuck at %+v", c.snapshot())
+		}
+		c.mu.Lock()
+		c.nextRetry = time.Time{} // Skip the 5 second pause between attempts.
+		c.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+}
